@@ -1,0 +1,45 @@
+name: Keep generated pages indexable
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'public/lego-instructions/**/index.html'
+      - 'public/search/index.html'
+      - 'public/sitemap-sets.xml'
+      - 'public/robots.txt'
+      - 'seo/indexability.py'
+      - 'seo/test_indexability.py'
+      - '.github/workflows/indexability-maintenance.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: indexability-maintenance
+  cancel-in-progress: false
+
+jobs:
+  repair-generated-seo:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: true
+      - name: Verify indexability rules
+        run: python3 -m unittest discover -s seo -p 'test_indexability.py' -v
+      - name: Repair generated SEO controls
+        run: python3 seo/indexability.py
+      - name: Commit repairs when needed
+        run: |
+          if git diff --quiet; then
+            echo "Generated SEO controls already match the indexability rules."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add public/lego-instructions public/search/index.html public/sitemap-sets.xml public/robots.txt
+          git commit -m "SEO: enforce published-guide indexability"
+          git push
