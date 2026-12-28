@@ -1,34 +1,24 @@
-"""Maintain an evergreen /latest/ landing page from published video pages.
-
-This intentionally does not edit Build_Website.py, sitemap lastmod, set HTML,
-product data, affiliate URLs, images or external video embeds. It is a targeted
-post-publish repair because Build_Website.py currently chooses a future year
-with only one video for the Latest page.
-
-Uses the site homepage's 'Latest YYYY LEGO instructions' grid as its source of
-recently uploaded video-guide links, then verifies each page's canonical, indexing
-eligibility and embedded VideoObject. Verified releases in the past 90 days are
-featured before other newly uploaded guides. The code does not guess dates.
-"""
+"""Maintain /latest/ with the newest verified instruction videos across all years."""
 from __future__ import annotations
 
 import base64
-from datetime import date, datetime, timedelta, timezone
-from html import escape, unescape
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from html import escape
 from html.parser import HTMLParser
 import json
 import os
 import re
-from urllib.parse import quote, urlsplit
+from urllib.parse import parse_qs, quote, urlsplit
 from urllib.request import Request, urlopen
 
 REPO = "critchx/brickinstructionsforyou-site"
 BASE = "https://www.brickinstructionsforyou.com"
-MAIN_PAGE = "public/index.html"
+SEARCH_INDEX = "public/data/search-index.json"
 LATEST_PAGE = "public/latest/index.html"
 LIMIT = 35
-NEW_RELEASE_WINDOW_DAYS = 90
-
+CANDIDATE_LIMIT = LIMIT * 3
 
 def api(method: str, path: str, payload: dict | None = None) -> dict:
     token = os.environ.get("GITHUB_TOKEN")
@@ -48,11 +38,15 @@ def api(method: str, path: str, payload: dict | None = None) -> dict:
         return json.load(r)
 
 
-def fetch(path: str) -> tuple[str, str]:
-    obj = api("GET", "contents/" + quote(path, safe="/"))
+def fetch(path: str, ref: str | None = None) -> tuple[str, str]:
+    suffix = "?ref=" + quote(ref, safe="") if ref else ""
+    obj = api("GET", "contents/" + quote(path, safe="/") + suffix)
+    sha = obj["sha"]
+    if obj.get("encoding") == "none":
+        obj = api("GET", "git/blobs/" + sha)
     if obj.get("encoding") != "base64":
         raise RuntimeError(f"Unexpected encoding for {path}")
-    return base64.b64decode(obj["content"]).decode("utf-8"), obj["sha"]
+    return base64.b64decode(obj["content"]).decode("utf-8"), sha
 
 
 def save(path: str, text: str, sha: str) -> None:
@@ -64,116 +58,165 @@ def save(path: str, text: str, sha: str) -> None:
     })
 
 
-def grid_inner(source: str, after_index: int) -> str:
-    """Extract one <div class='grid'> robustly despite inner card <div>s."""
-    match = re.search(r'<div\b[^>]*class="[^"]*\bgrid\b[^"]*"[^>]*>', source[after_index:])
-    if not match:
-        raise ValueError("Latest video grid not found in homepage")
-    opening_start = after_index + match.start()
-    opening_end = after_index + match.end()
-    depth = 1
-    for token in re.finditer(r'<div\b[^>]*>|</div\s*>', source[opening_end:], re.I):
-        depth += -1 if token.group().lower().startswith('</div') else 1
-        if depth == 0:
-            return source[opening_end:opening_end + token.start()]
-    raise ValueError(f"Unclosed grid at {opening_start}")
+
+def timestamp(value: object) -> datetime | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        return dt.astimezone(timezone.utc) if dt.tzinfo else None
+    except ValueError:
+        return None
 
 
-def homepage_candidates(homepage: str, today: date) -> tuple[int, list[tuple[str, str, str]]]:
-    """(year, [(site-relative URL, full reusable card HTML, readable title)])."""
-    matches = list(re.finditer(r'<h2>Latest\s+(20\d{2})\s+LEGO instructions</h2>', homepage, re.I))
-    matches = [m for m in matches if int(m.group(1)) <= today.year]
-    if not matches:
-        raise ValueError("No current/past-year Latest guide section found on homepage")
-    match = max(matches, key=lambda m: int(m.group(1)))
-    year = int(match.group(1))
-    inner = grid_inner(homepage, match.end())
-    cards = []
+def video_id(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        url = urlsplit(value)
+        if url.scheme != "https":
+            return None
+        if url.hostname == "youtu.be":
+            ident = url.path.strip("/")
+        elif url.hostname in {"youtube.com", "www.youtube.com", "youtube-nocookie.com", "www.youtube-nocookie.com"}:
+            ident = parse_qs(url.query).get("v", [""])[0] if url.path == "/watch" else (
+                url.path.removeprefix("/embed/") if url.path.startswith("/embed/") else "")
+        else:
+            return None
+        return ident if re.fullmatch(r"[A-Za-z0-9_-]{11}", ident) else None
+    except ValueError:
+        return None
+
+
+@dataclass(frozen=True)
+class Guide:
+    link: str
+    title: str
+    number: str
+    name: str
+    theme: str
+    year: str
+    image: str
+    video: str
+    published: datetime
+
+
+def index_candidates(source: str, now: datetime) -> list[Guide]:
+    rows = json.loads(source)
+    if not isinstance(rows, list):
+        raise ValueError("Search index must be a list of set records")
+    candidates = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        link = row.get("page_url", "")
+        published = timestamp(row.get("published_at"))
+        video = video_id(row.get("video_url"))
+        if (not isinstance(link, str) or not re.fullmatch(r"/lego-instructions/[a-z0-9-]+/", link)
+                or not published or published > now or not video):
+            continue
+        year = str(row.get("year") or "")
+        number = str(row.get("set_number") or "").strip()
+        name = str(row.get("name") or "").strip()
+        if not number or not name or not re.fullmatch(r"20\d{2}|19\d{2}", year):
+            continue
+        image = row.get("image_480") or row.get("image") or ""
+        if not isinstance(image, str) or not re.fullmatch(r"/images/[A-Za-z0-9/_\-.]+(?:\?v=[A-Za-z0-9]+)?", image) or ".." in image:
+            image = "/assets/brick-instructions-logo.svg"
+        candidates.append(Guide(link, number + " " + name, number, name, str(row.get("theme") or "LEGO"),
+                                year, image, video, published))
+    candidates.sort(key=lambda guide: (guide.published, guide.link), reverse=True)
     seen = set()
-    for cm in re.finditer(r'(<a class="set-card" href="(?P<href>/lego-instructions/[^"?]+/)">[\s\S]*?</a>)', inner):
-        link = cm.group("href")
-        if link in seen:
-            continue
-        seen.add(link)
-        content = cm.group(1)
-        name = re.search(r'<div class="set-name">([\s\S]*?)</div>', content)
-        number = re.search(r'<div class="set-number">([\s\S]*?)</div>', content)
-        if not name or not number:
-            continue
-        title = unescape(re.sub(r'<[^>]+>', '', number.group(1)).strip() + " " + re.sub(r'<[^>]+>', '', name.group(1)).strip())
-        cards.append((link, content, title))
-        if len(cards) >= LIMIT:
-            break
-    if len(cards) < 5:
-        raise ValueError(f"Homepage has only {len(cards)} new video guides; refusing to replace /latest/")
-    return year, cards
+    unique = []
+    for guide in candidates:
+        if guide.link not in seen:
+            seen.add(guide.link)
+            unique.append(guide)
+    if len(unique) < 5:
+        raise ValueError("Fewer than five published candidates; refusing to change Latest")
+    return unique[:CANDIDATE_LIMIT]
 
 
 class PageFacts(HTMLParser):
     def __init__(self):
         super().__init__(convert_charrefs=True)
-        self.canonical = ""
-        self.robots = ""
-        self.content = []
-        self.in_script = False
-        self.visible = []
+        self.canonicals = []
+        self.robots = []
+        self.scripts = []
+        self.current = None
 
-    def handle_starttag(self, tag: str, attrs):
+    def handle_starttag(self, tag, attrs):
         d = {k.lower(): v or "" for k, v in attrs}
         if tag == "link" and "canonical" in d.get("rel", "").lower().split():
-            self.canonical = d.get("href", "")
+            self.canonicals.append(d.get("href", ""))
         if tag == "meta" and d.get("name", "").lower() in ("robots", "googlebot"):
-            self.robots += " " + d.get("content", "").lower()
-        if tag == "script":
-            self.in_script = True
-        if tag == "style":
-            self.in_script = True
+            self.robots.append(d.get("content", "").lower())
+        if tag == "script" and d.get("type", "").lower() == "application/ld+json":
+            self.current = []
 
     def handle_endtag(self, tag):
-        if tag in ("script", "style"):
-            self.in_script = False
+        if tag == "script" and self.current is not None:
+            try:
+                self.scripts.append(json.loads("".join(self.current)))
+            except ValueError:
+                pass
+            self.current = None
 
     def handle_data(self, data):
-        if not self.in_script:
-            self.visible.append(data)
+        if self.current is not None:
+            self.current.append(data)
 
 
-def inspect_published(url: str, page: str, today: date) -> tuple[bool, date | None]:
+def walk_json(obj):
+    if isinstance(obj, dict):
+        yield obj
+        for value in obj.values():
+            yield from walk_json(value)
+    elif isinstance(obj, list):
+        for value in obj:
+            yield from walk_json(value)
+
+
+def inspect_published(guide: Guide, page: str) -> bool:
     facts = PageFacts()
     facts.feed(page)
-    if facts.canonical.rstrip("/") != url.rstrip("/"):
-        return False, None
-    if re.search(r'\b(noindex|none)\b', facts.robots):
-        return False, None
-    if not re.search(r'"@type"\s*:\s*"VideoObject"', page):
-        return False, None
-    visible = re.sub(r'\s+', ' ', ' '.join(facts.visible))
-    found = re.search(r'\breleased on\s+(\d{1,2}\s+[A-Za-z]+\s+20\d{2})\b', visible, re.I)
-    if found:
-        try:
-            release = datetime.strptime(found.group(1), "%d %B %Y").date()
-            if release <= today:
-                return True, release
-        except ValueError:
-            pass
-    return True, None
+    if facts.canonicals != [BASE + guide.link] or re.search(r"\b(noindex|none)\b", " ".join(facts.robots)):
+        return False
+    for item in walk_json(facts.scripts):
+        kind = item.get("@type")
+        if kind == "VideoObject" or isinstance(kind, list) and "VideoObject" in kind:
+            if video_id(item.get("embedUrl")) == guide.video and timestamp(item.get("uploadDate")) == guide.published:
+                return True
+    return False
 
 
-def replacement_main(year: int, released: list[tuple], others: list[tuple]) -> str:
-    def section(heading: str, subtitle: str, cards: list[tuple]) -> str:
-        if not cards:
-            return ""
-        return ('<section class="latest-video-section" aria-label="' + escape(heading, quote=True) + '">' +
-                '<div class="results-header"><div><h2>' + escape(heading) + '</h2><p>' + escape(subtitle) + '</p></div></div>' +
-                '<div class="grid">' + '\n'.join(card for _, card, *_ in cards) + '</div></section>')
-    intro = ('<main id="pageContent"><div class="results-header"><div>'
-             '<h1>Latest LEGO Building Instructions</h1>'
-             '<p>Explore newly published, step-by-step LEGO video guides. Recent releases are shown first when their release dates are verified.</p>'
-             '</div><a class="btn-outline" href="/' + str(year) + '/">BROWSE ' + str(year) + ' SETS</a></div>')
-    intro += section('Recently released LEGO sets', 'Sets with published video guides and confirmed release dates within the last 90 days.', released)
-    intro += section('Newest instruction videos', 'More newly added guides, including promotional and magazine builds. Release dates may vary.', others)
-    intro += '<p style="margin-top:24px;">Looking for sets not yet available? <a href="/upcoming/">Browse upcoming LEGO sets</a>.</p></main>'
-    return intro
+def card(guide: Guide, now: datetime) -> str:
+    esc = escape
+    published = guide.published.strftime("%d %b %Y").lstrip("0")
+    badge = '<span class="badge-new">NEW</span>' if (now - guide.published).days < 14 else ""
+    return ('<a class="set-card" href="' + esc(guide.link, quote=True) + '">' + badge +
+            '<img src="' + esc(guide.image, quote=True) + '" alt="' +
+            esc("LEGO " + guide.theme + " " + guide.title + " building instructions", quote=True) +
+            '" width="320" height="180" loading="lazy" decoding="async" referrerpolicy="no-referrer" ' +
+            'onerror="this.onerror=null;this.src=\'/assets/brick-instructions-logo.svg\';">' +
+            '<div class="set-info"><div class="set-number">' + esc(guide.number) +
+            '</div><div class="set-name">' + esc(guide.name) +
+            '</div><div class="set-meta">' + esc(guide.theme + " • " + guide.year) +
+            '</div><div class="set-meta">Video published ' + published + '</div></div></a>')
+
+
+def replacement_main(guides: list[Guide], now: datetime) -> str:
+    year = str(now.year)
+    return ('<main id="pageContent"><div class="results-header"><div>'
+            '<h1>Latest LEGO Building Instructions</h1>'
+            '<p>Discover the newest published instruction videos across all set years, ordered by video publication date.</p>'
+            '</div><a class="btn-outline" href="/' + year + '/">BROWSE ' + year + ' SETS</a></div>'
+            '<section class="latest-video-section" aria-label="Newest instruction videos">'
+            '<div class="results-header"><div><h2>Newest instruction videos</h2>'
+            '<p>Includes older builds and upcoming sets with published videos.</p></div></div>'
+            '<div class="grid">' + '\n'.join(card(g, now) for g in guides) + '</div></section>'
+            '<p style="margin-top:24px;">Looking for sets not yet available? '
+            '<a href="/upcoming/">Browse upcoming LEGO sets</a>.</p></main>')
 
 
 def replace_meta(page: str, label: str, old_pattern: str, new_html: str) -> str:
@@ -183,40 +226,29 @@ def replace_meta(page: str, label: str, old_pattern: str, new_html: str) -> str:
     return out
 
 
-def rewrite(home: str, latest: str, pages: dict[str, str], today: date) -> tuple[str, dict]:
-    year, cards = homepage_candidates(home, today)
-    released = []
-    other = []
+def rewrite(source: str, latest: str, pages: dict[str, str], now: datetime) -> tuple[str, dict]:
+    guides = []
     skipped = []
-    for link, card, name in cards:
-        url = BASE + link
-        if link not in pages:
-            skipped.append((link, "HTML unavailable"))
-            continue
-        valid, release = inspect_published(url, pages[link], today)
-        if not valid:
-            skipped.append((link, "missing video, canonical mismatch or noindex"))
-            continue
-        item = (link, card, name, release)
-        if release and today >= release and (today - release).days <= NEW_RELEASE_WINDOW_DAYS:
-            released.append(item)
+    for guide in index_candidates(source, now):
+        if guide.link not in pages:
+            skipped.append((guide.link, "HTML unavailable"))
+        elif not inspect_published(guide, pages[guide.link]):
+            skipped.append((guide.link, "canonical, indexability or video/date mismatch"))
         else:
-            other.append(item)
-    released.sort(key=lambda item: item[3], reverse=True)
-    if len(released) + len(other) < 5:
-        raise ValueError("Not enough verified published guides to replace Latest hub")
+            guides.append(guide)
+            if len(guides) == LIMIT:
+                break
+    if len(guides) < 5:
+        raise ValueError("Not enough verified published guides to replace Latest")
     title = "Latest LEGO Building Instructions – New Video Guides"
-    desc = "Browse recently released LEGO sets and the latest published step-by-step instruction videos, with set details and video chapters where available."
-    out = latest
-    out = replace_meta(out, "HTML title", r'<title>[\s\S]*?</title>', '<title>' + title + '</title>')
+    desc = "Browse the latest published step-by-step LEGO instruction videos across all set years, ordered by video publication date."
+    out = replace_meta(latest, "HTML title", r'<title>[\s\S]*?</title>', '<title>' + title + '</title>')
     out = replace_meta(out, "description", r'<meta name="description" content="[^"]*"\s*/?>', '<meta name="description" content="' + escape(desc, quote=True) + '">')
-    for prop in ("og:title", "twitter:title"):
-        out = replace_meta(out, prop, r'<meta (?:name|property)="' + re.escape(prop) + r'" content="[^"]*"\s*/?>', '<meta ' + ('property' if prop.startswith('og:') else 'name') + '="' + prop + '" content="' + escape(title, quote=True) + '">')
-    for prop in ("og:description", "twitter:description"):
-        out = replace_meta(out, prop, r'<meta (?:name|property)="' + re.escape(prop) + r'" content="[^"]*"\s*/?>', '<meta ' + ('property' if prop.startswith('og:') else 'name') + '="' + prop + '" content="' + escape(desc, quote=True) + '">')
+    for prop, value in (("og:title", title), ("twitter:title", title), ("og:description", desc), ("twitter:description", desc)):
+        out = replace_meta(out, prop, r'<meta (?:name|property)="' + re.escape(prop) + r'" content="[^"]*"\s*/?>',
+                           '<meta ' + ('property' if prop.startswith('og:') else 'name') + '="' + prop + '" content="' + escape(value, quote=True) + '">')
     out = re.sub(r'LATEST\s+20\d{2}\s+VIDEOS', 'LATEST VIDEO GUIDES', out, flags=re.I)
-    out = replace_meta(out, "main page content", r'<main id="pageContent">[\s\S]*?</main>', replacement_main(year, released, other))
-    items = released + other
+    out = replace_meta(out, "main page content", r'<main id="pageContent">[\s\S]*?</main>', replacement_main(guides, now))
     schema = {
         "@context": "https://schema.org",
         "@type": "CollectionPage",
@@ -227,10 +259,8 @@ def rewrite(home: str, latest: str, pages: dict[str, str], today: date) -> tuple
         "isPartOf": {"@id": BASE + "/#website"},
         "mainEntity": {
             "@type": "ItemList",
-            "itemListElement": [
-                {"@type": "ListItem", "position": i, "url": BASE + item[0], "name": item[2]}
-                for i, item in enumerate(items, 1)
-            ],
+            "itemListElement": [{"@type": "ListItem", "position": i, "url": BASE + g.link, "name": g.title}
+                                for i, g in enumerate(guides, 1)],
         },
     }
     script = '<script id="latestPublishedItemList" type="application/ld+json">' + json.dumps(schema, ensure_ascii=False, separators=(",", ":")).replace("<", "\\u003c") + '</script>'
@@ -238,32 +268,46 @@ def rewrite(home: str, latest: str, pages: dict[str, str], today: date) -> tuple
         out = replace_meta(out, "latest JSON-LD", r'<script id="latestPublishedItemList" type="application/ld\+json">[\s\S]*?</script>', script)
     else:
         out = replace_meta(out, "head closing tag", r'</head>', script + '\n</head>')
-    return out, {"year": year, "recently_released": len(released), "newest_guides": len(other), "skipped": skipped,
-                 "release_titles": [x[2] for x in released]}
+    return out, {"published_guides": len(guides), "newest": [g.title for g in guides], "skipped": skipped}
 
 
 def main() -> None:
     if os.environ.get("GITHUB_REPOSITORY") != REPO:
         raise RuntimeError("This script is restricted to the correct website repository")
-    home, _ = fetch(MAIN_PAGE)
-    latest, sha = fetch(LATEST_PAGE)
-    today = datetime.now(timezone.utc).date()
-    year, cards = homepage_candidates(home, today)
-    page_text = {}
-    for link, card, name in cards:
-        relative_path = "public" + urlsplit(link).path + "index.html"
+    ref = api("GET", "git/ref/heads/main")["object"]["sha"]
+    source, source_sha = fetch(SEARCH_INDEX, ref)
+    latest, sha = fetch(LATEST_PAGE, ref)
+    now = datetime.now(timezone.utc)
+    candidates = index_candidates(source, now)
+
+    def read(guide):
         try:
-            page_text[link], _ = fetch(relative_path)
+            return fetch("public" + guide.link + "index.html", ref)[0]
         except Exception as exc:
-            print(f"WARN: skipped {link}, cannot read page ({type(exc).__name__})")
-    updated, result = rewrite(home, latest, page_text, today)
+            print(f"WARN: cannot read {guide.link} ({type(exc).__name__})")
+            return None
+
+    pages = {}
+    verified = 0
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        for start in range(0, len(candidates), 12):
+            batch = candidates[start:start + 12]
+            for guide, page in zip(batch, pool.map(read, batch)):
+                if page is not None:
+                    pages[guide.link] = page
+                    verified += int(inspect_published(guide, page))
+            if verified >= LIMIT:
+                break
+    updated, result = rewrite(source, latest, pages, now)
     print(json.dumps(result, ensure_ascii=False))
+    current = api("GET", "contents/" + quote(SEARCH_INDEX, safe="/"))
+    if current["sha"] != source_sha:
+        raise RuntimeError("Search index changed during validation; newer push must refresh Latest")
     if updated == latest:
         print("Latest hub already up to date; no commit")
     else:
         save(LATEST_PAGE, updated, sha)
         print("Updated /latest/ page in GitHub; automatic site deployment can publish it")
-    print("Note: Google's indexing decision remains independent of these changes")
 
 
 if __name__ == "__main__":

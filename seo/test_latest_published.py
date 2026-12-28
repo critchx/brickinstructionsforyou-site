@@ -1,25 +1,32 @@
-from datetime import date
-import re
+import base64
+from datetime import datetime, timezone
+import json
 import sys
 from pathlib import Path
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from latest_published import homepage_candidates, inspect_published, rewrite, BASE
+from latest_published import BASE, fetch, index_candidates, inspect_published, rewrite
 
-CARD = '''<a class="set-card" href="/lego-instructions/{slug}/"><span class="badge-new">NEW</span><div class="set-info"><div class="set-number">{number}</div><div class="set-name">{name}</div><div class="set-meta">Icons • 2026</div></div></a>'''
+NOW = datetime(2026, 12, 28, tzinfo=timezone.utc)
 
-def home():
-    cards = [CARD.format(slug=f"{i}-test", number=i, name=f"Model {i}") for i in range(1, 8)]
-    return ('<html><div class="grid"><a href="/other/">OTHER</a></div>'
-            '<h2>Latest 2026 LEGO instructions</h2><p>Fresh guides</p><div class="grid">' + '\n'.join(cards) + '</div><footer></footer></html>')
+def record(i, year="2026", when=None):
+    return {"set_number": str(i), "name": "Model & " + str(i), "theme": "Icons",
+            "year": year, "page_url": f"/lego-instructions/{i}-test/",
+            "image": f"/images/cards/{i}.webp?v=abc",
+            "video_url": f"https://www.youtube.com/watch?v=abcdefghij{i}",
+            "published_at": when or f"2026-12-{i+10:02d}T00:00:00Z"}
 
-def page(i, release="1 November 2026", noindex=False, has_video=True):
-    return ('<html><head><link rel="canonical" href="' + BASE + f'/lego-instructions/{i}-test/">' +
-            ('<meta name="robots" content="noindex">' if noindex else '') + '</head><body>' +
-            (f'<p>Released on {release}.</p>' if release else '') +
-            ('<script type="application/ld+json">{"@type":"VideoObject"}</script>' if has_video else '') +
-            '</body></html>')
+def page(row, noindex=False, wrong_date=False, wrong_canonical=False, no_video=False):
+    video = row["video_url"].split("=")[-1]
+    schema = {"@graph":[{"@type":"VideoObject", "embedUrl":"https://www.youtube-nocookie.com/embed/"+video,
+                         "uploadDate":"2026-01-01T00:00:00Z" if wrong_date else row["published_at"]}]}
+    return ('<html><head><link rel="canonical" href="' + BASE +
+            ("/wrong/" if wrong_canonical else row["page_url"]) + '">' +
+            ('<meta name="googlebot" content="noindex">' if noindex else '') +
+            ('<script type="application/ld+json">' + json.dumps(schema) + '</script>' if not no_video else '') +
+            '</head><body></body></html>')
 
 def latest():
     return ('<html><head><title>Latest 2027 LEGO Instructions</title>'
@@ -34,51 +41,55 @@ def latest():
 
 class TestLatestPublished(unittest.TestCase):
     def setUp(self):
-        self.today = date(2026, 11, 14)
-        self.pages = {f"/lego-instructions/{i}-test/": page(i) for i in range(1, 8)}
+        self.rows = [record(i, year="2025" if i==7 else "2027" if i==6 else "2026") for i in range(1,8)]
+        self.source = json.dumps(self.rows)
+        self.pages = {r["page_url"]: page(r) for r in self.rows}
 
-    def test_selects_correct_homepage_grid(self):
-        year, cards = homepage_candidates(home(), self.today)
-        self.assertEqual(year, 2026)
-        self.assertEqual(len(cards), 7)
-        self.assertEqual(cards[0][2], '1 Model 1')
-        self.assertNotIn('/other/', cards[0][0])
-
-    def test_rewrites_latest_with_video_guides_and_links(self):
-        out, report = rewrite(home(), latest(), self.pages, self.today)
-        self.assertEqual(report['recently_released'], 7)
-        self.assertNotIn('LATEST 2027 VIDEOS', out)
-        self.assertIn('Latest LEGO Building Instructions', out)
-        self.assertIn('/lego-instructions/1-test/', out)
-        self.assertIn('id="latestPublishedItemList"', out)
+    def test_newest_across_all_years(self):
+        guides = index_candidates(self.source, NOW)
+        self.assertEqual([g.year for g in guides[:3]], ["2025","2027","2026"])
+        self.assertEqual([g.number for g in guides], list("7654321"))
+        out, report = rewrite(self.source, latest(), self.pages, NOW)
+        self.assertEqual(report["published_guides"], 7)
+        self.assertLess(out.index('href="/lego-instructions/7-test/"'), out.index('href="/lego-instructions/6-test/"'))
+        self.assertIn("Model &amp; 7", out)
         self.assertIn('<footer>Keep</footer>', out)
-        self.assertIn('Recently released LEGO sets', out)
+        self.assertIn('id="latestPublishedItemList"', out)
 
-    def test_skips_nonindexable_and_missing_video(self):
-        self.pages['/lego-instructions/1-test/'] = page(1, noindex=True)
-        self.pages['/lego-instructions/2-test/'] = page(2, has_video=False)
-        out, report = rewrite(home(), latest(), self.pages, self.today)
-        self.assertEqual(len(report['skipped']), 2)
-        self.assertNotIn('href="/lego-instructions/1-test/"', out)
-        self.assertNotIn('href="/lego-instructions/2-test/"', out)
+    def test_filters_invalid_video_and_noindex(self):
+        self.pages[self.rows[6]["page_url"]] = page(self.rows[6], noindex=True)
+        self.pages[self.rows[5]["page_url"]] = page(self.rows[5], no_video=True)
+        out, report = rewrite(self.source, latest(), self.pages, NOW)
+        self.assertEqual(report["published_guides"], 5)
+        self.assertNotIn('href="/lego-instructions/7-test/"', out)
+        self.assertNotIn('href="/lego-instructions/6-test/"', out)
 
-    def test_future_releases_not_in_released_section(self):
-        self.pages['/lego-instructions/1-test/'] = page(1, release="1 January 2027")
-        out, report = rewrite(home(), latest(), self.pages, self.today)
-        self.assertEqual(report['recently_released'], 6)
-        self.assertIn('Newest instruction videos', out)
+    def test_canonical_and_date_mismatch(self):
+        guide = index_candidates(self.source, NOW)[0]
+        self.assertFalse(inspect_published(guide, page(self.rows[-1], wrong_canonical=True)))
+        self.assertFalse(inspect_published(guide, page(self.rows[-1], wrong_date=True)))
 
-    def test_canonical_mismatch_rejected(self):
-        self.assertEqual(inspect_published(BASE+'/lego-instructions/1-test/', page(2), self.today), (False, None))
+    def test_future_upload_and_duplicate(self):
+        future = record(8, "2027", "2027-01-01T00:00:00Z")
+        guides = index_candidates(json.dumps(self.rows + [future,self.rows[-1]]), NOW)
+        self.assertEqual(len(guides), 7)
+        self.assertNotIn("8", [g.number for g in guides])
 
     def test_idempotent(self):
-        out, _ = rewrite(home(), latest(), self.pages, self.today)
-        second, _ = rewrite(home(), out, self.pages, self.today)
-        self.assertEqual(out, second)
+        output, _ = rewrite(self.source, latest(), self.pages, NOW)
+        second, _ = rewrite(self.source, output, self.pages, NOW)
+        self.assertEqual(output, second)
 
-    def test_refuses_tiny_homepage_section(self):
+    def test_refuses_tiny_catalogue(self):
         with self.assertRaises(ValueError):
-            homepage_candidates('<h2>Latest 2026 LEGO instructions</h2><div class="grid"></div>', self.today)
+            index_candidates("[]", NOW)
 
-if __name__ == '__main__':
+    def test_large_search_index_blob_fallback(self):
+        with patch("latest_published.api", side_effect=[{"sha":"abc","encoding":"none"},
+                   {"encoding":"base64","content":base64.b64encode(b"[]").decode()}]) as api:
+            self.assertEqual(fetch("public/data/search-index.json","ref"), ("[]","abc"))
+            api.assert_any_call("GET","git/blobs/abc")
+
+
+if __name__ == "__main__":
     unittest.main()
